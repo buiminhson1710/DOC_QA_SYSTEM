@@ -130,52 +130,6 @@ def detect_intent(question: str, records: list[dict[str, Any]]) -> Optional[Inte
     known = _known_docs(records)
     docs = resolve_docs(q, known)
     articles = set(re.findall(r"\bdieu\s+(\d+[a-z]?)\b", q))
-    # Câu hỏi về hạn mức giá trị chỉ định thầu
-    if (
-        not docs
-        and not articles
-        and "chi dinh thau" in q
-        and any(
-            term in q
-            for term in (
-                "bao nhieu",
-                "gia tri",
-                "han muc",
-                "nguong",
-                "khong qua",
-                "muc tien",
-            )
-        )
-        and known.get("214/2025/NĐ-CP", {}).get("ingested")
-    ):
-        return Intent(
-            kind="thresholds",
-            doc="214/2025/NĐ-CP",
-            article="78",
-        )    
-    # Câu hỏi chủ đề chung về chỉ định thầu
-    if (
-        not docs
-        and not articles
-        and "chi dinh thau" in q
-        and any(
-            term in q
-            for term in (
-                "truong hop",
-                "ap dung",
-                "quy dinh",
-                "dieu kien",
-                "nao",
-                "bao gom",
-            )
-        )
-        and known.get("214/2025/NĐ-CP", {}).get("ingested")
-    ):
-        return Intent(
-            kind="article_topic",
-            doc="214/2025/NĐ-CP",
-            article="78",
-        )
     if (not docs and not articles and len(q) < 100 and _has(q, _LIST_SCOPE) and _has(q, _LIST_OBJ)
             and _has(q, _LIST_ASK) and not any(w in q for w in _LIST_EXCLUDE)):
         return Intent("list")

@@ -607,8 +607,10 @@ class RAGEngine:
         return {"filename": filename, "updated_related_documents": synced}
 
     # ------------------------------------------------------------------ chat
-    async def _lexical_hits(self, question: str) -> list[tuple[Hit, float]]:
-        """Tìm từ khoá BM25 trên toàn bộ chunk (chỉ mục dựng lại khi kho tài liệu đổi)."""
+    async def _lexical_hits(self, question: str, target_docs: Optional[list[str]] = None) -> list[tuple[Hit, float]]:
+        """Tìm từ khoá BM25 trên các chunk (chỉ mục dựng lại khi kho tài liệu đổi).
+        Nếu target_docs được cung cấp, kết quả chỉ lấy các chunk thuộc các văn bản này.
+        """
         if self._lex is None or self._lex[0] != self._corpus_version:
             allhits = await asyncio.to_thread(self._q.scroll_all)
             self._lex = (
@@ -620,7 +622,21 @@ class RAGEngine:
                 {h.id: h for h in allhits},
             )
         _, index, by_id = self._lex
-        return [(by_id[i], score) for i, score in index.search(question, self._s.lexical_top_k) if i in by_id]
+        raw_results = index.search(question, self._s.lexical_top_k * 3 if target_docs else self._s.lexical_top_k)
+        
+        target_set = set(target_docs) if target_docs else None
+        filtered: list[tuple[Hit, float]] = []
+        for i, score in raw_results:
+            if i in by_id:
+                h = by_id[i]
+                if target_set is not None:
+                    doc_num = h.payload.get("doc_number")
+                    if doc_num not in target_set:
+                        continue
+                filtered.append((h, score))
+                if len(filtered) >= self._s.lexical_top_k:
+                    break
+        return filtered
 
     async def _prepare(self, question: str, top_k: int, tm: "_Timer") -> dict[str, Any]:
         """Embedding -> tìm vector + từ khoá -> trộn RRF -> mở rộng văn bản sửa đổi -> ghim điều khoản -> cắt theo ngân sách."""
@@ -656,7 +672,7 @@ class RAGEngine:
             vec_hits = await asyncio.to_thread(self._q.search, query_vec, top_k, doc_numbers=target_docs)
         tm.lap("vector")
         
-        lex = await self._lexical_hits(question) if self._s.hybrid_search else []
+        lex = await self._lexical_hits(question, target_docs=target_docs) if self._s.hybrid_search else []
         tm.lap("lexical")
 
         by_id: dict[str, Hit] = {h.id: h for h in vec_hits}
@@ -1051,10 +1067,6 @@ class RAGEngine:
                 result = self._direct_relations(intent, records)
             elif intent.kind == "amendments_list":
                 result = await self._direct_amendments_list(intent)
-            elif intent.kind == "thresholds":
-                result = await self._direct_thresholds(intent)
-            elif intent.kind == "article_topic":
-                result = await self._direct_article_topic(intent)
             elif intent.kind == "article":
                 result = await self._direct_article(intent)
             elif intent.kind == "article_amendments":
@@ -1391,282 +1403,7 @@ class RAGEngine:
         ])
 
         return "\n".join(lines), sources   
-    async def _direct_thresholds(
-        self, intent: DA.Intent
-    ) -> Optional[tuple[str, list[dict[str, Any]]]]:
-        """Trả lời trực tiếp câu hỏi về ngưỡng giá trị chỉ định thầu."""
-        amending_doc = "349/2026/NĐ-CP"
 
-        amended = await self._merged_doc(amending_doc)
-        if amended is None:
-            return None
-
-        text, starts, pages = amended
-        blocks = DA.extract_amendment_blocks(text, "78")
-        if not blocks:
-            return None
-
-        # Ưu tiên trích dẫn bắt đầu đúng tại phần sửa khoản 4.
-        marker = "sửa đổi, bổ sung khoản 4"
-        offset = text.casefold().find(marker)
-
-        if offset >= 0:
-            evidence = text[offset:offset + 1200].strip()
-            page = DA.page_at(offset, starts, pages)
-        else:
-            evidence = "\n\n".join(
-                block for _, block in blocks
-            ).strip()
-            page = DA.page_at(blocks[0][0], starts, pages)
-
-        source = self._doc_source(
-            1,
-            amending_doc,
-            content=evidence,
-            page=page,
-            is_amendment=True,
-        )
-
-        lines = [
-            "HẠN MỨC GIÁ TRỊ ĐƯỢC ÁP DỤNG CHỈ ĐỊNH THẦU",
-            "",
-            "Theo khoản 4 Điều 78 Nghị định 214/2025/NĐ-CP, "
-            "đã được sửa đổi tại khoản 5 Điều 4 Nghị định "
-            "349/2026/NĐ-CP:",
-            "",
-            "1. Gói thầu thuộc dự toán mua sắm không hình thành "
-            "dự án: giá gói thầu không quá 01 tỷ đồng.",
-            "",
-            "2. Gói thầu dịch vụ tư vấn thuộc dự án: giá gói thầu "
-            "không quá 03 tỷ đồng.",
-            "",
-            "3. Gói thầu dịch vụ phi tư vấn, hàng hóa, xây lắp, "
-            "hỗn hợp thuộc dự án: giá gói thầu không quá 05 tỷ đồng.",
-            "",
-            "Lưu ý: Đây là các ngưỡng giá trị thuộc khoản 4 Điều 78, "
-            "không phải điều kiện duy nhất áp dụng cho mọi trường hợp "
-            "chỉ định thầu. Các trường hợp khác tại Điều 78 phải được "
-            "đánh giá theo điều kiện tương ứng; quy trình lựa chọn nhà "
-            "thầu cần xác định riêng theo quy định áp dụng.",
-        ]
-
-        link = with_page(
-            source["file_url"],
-            source["page"],
-            source["filename"],
-        )
-
-        if link:
-            lines += ["", f"📎 Nguồn pháp lý: {link}"]
-
-        return "\n".join(lines), [source]
-    async def _direct_article_topic(
-        self, intent: DA.Intent
-    ) -> Optional[tuple[str, list[dict[str, Any]]]]:
-        """Tổng hợp các trường hợp chỉ định thầu và nội dung sửa đổi."""
-        doc = intent.doc or ""
-        art = intent.article or ""
-
-        if not doc or not art:
-            return None
-
-        # Chỉ dùng bản tổng hợp chuyên biệt cho Điều 78.
-        if doc != "214/2025/NĐ-CP" or art != "78":
-            return await self._direct_article(
-                DA.Intent(kind="article", doc=doc, article=art)
-            )
-
-        original = await self._merged_doc(doc)
-        if original is None:
-            return None
-
-        original_text, original_starts, original_pages = original
-        span = DA.extract_article(original_text, art)
-        if span is None:
-            return None
-
-        # Trích dẫn phải chứa nội dung thực tế từ tài liệu.
-        article_text = original_text[span[0]:span[1]].strip()
-        original_page = DA.page_at(
-            span[0], original_starts, original_pages
-        )
-
-        relation = self._rel.payload_for(doc)
-        amending_doc = "349/2026/NĐ-CP"
-
-        if amending_doc not in relation.get("amended_by", []):
-            return await self._direct_article(
-                DA.Intent(kind="article", doc=doc, article=art)
-            )
-
-        amended = await self._merged_doc(amending_doc)
-        if amended is None:
-            return None
-
-        amended_text, amended_starts, amended_pages = amended
-        blocks = DA.extract_amendment_blocks(amended_text, art)
-        if not blocks:
-            return None
-
-        amendment_text = "\n\n".join(
-            block for _, block in blocks
-        ).strip()
-        amendment_page = DA.page_at(
-            blocks[0][0], amended_starts, amended_pages
-        )
-
-        # Hai nguồn đều lưu nội dung được trích xuất thật.
-        sources = [
-            self._doc_source(
-                1,
-                doc,
-                content=article_text,
-                page=original_page,
-                article="Điều 78",
-            ),
-            self._doc_source(
-                2,
-                amending_doc,
-                content=amendment_text,
-                page=amendment_page,
-                is_amendment=True,
-            ),
-        ]
-
-        lines = [
-            "CÁC TRƯỜNG HỢP ĐƯỢC ÁP DỤNG CHỈ ĐỊNH THẦU",
-            "",
-            "Căn cứ Điều 78 Nghị định 214/2025/NĐ-CP, "
-            "đối chiếu các nội dung sửa đổi tại Điều 4 "
-            "Nghị định 349/2026/NĐ-CP:",
-            "",
-            "1. Gói thầu có yêu cầu cấp bách, khẩn cấp",
-            "- Phục vụ quốc phòng, an ninh, đối ngoại và bảo vệ "
-            "chủ quyền quốc gia.",
-            "- Ngăn chặn, khắc phục hậu quả hoặc cứu trợ do thiên tai, "
-            "hỏa hoạn, dịch bệnh, tai nạn, sự cố, thảm họa và sự kiện "
-            "bất khả kháng.",
-            "- Ngăn ngừa nguy hại đến tính mạng, tài sản hoặc công trình "
-            "liền kề; bảo đảm hoạt động khám chữa bệnh và cấp cứu.",
-            "- Phục vụ phòng, chống dịch bệnh, hỗ trợ các đoàn ngoại giao "
-            "và dự án đầu tư công khẩn cấp theo điều kiện luật định.",
-            "",
-            "2. Gói thầu cần đẩy nhanh tiến độ, bảo đảm chất lượng "
-            "và hiệu quả",
-            "- Gói thầu thuộc dự án hoặc dự toán mua sắm cần thực hiện "
-            "ngay theo các nghị quyết, kết luận và văn bản chỉ đạo "
-            "của cơ quan có thẩm quyền.",
-            "- Gói thầu cần bảo đảm kết nối, đồng bộ giữa các công trình "
-            "thuộc dự án; gói thầu thuộc dự án đầu tư công đặc biệt.",
-            "- Các gói thầu phục vụ hội nghị, hội thảo, sự kiện cấp bách; "
-            "mua sắm, vận chuyển hoặc bảo quản hàng dự trữ quốc gia "
-            "trong những trường hợp được quy định.",
-            "- Gói thầu sửa chữa, cải tạo trụ sở làm việc, nhà lưu trú "
-            "công vụ gắn với yêu cầu cấp bách về chuyển đổi số, công nghệ "
-            "thông tin hoặc sắp xếp đơn vị hành chính, tổ chức bộ máy.",
-            "- Gói thầu xây lắp có tính chất tương tự gói thầu trước đó "
-            "đã đấu thầu rộng rãi hoặc hạn chế và nhà thầu đã thực hiện "
-            "đáp ứng tiến độ, chất lượng, hiệu quả trong thời hạn luật định.",
-            "- Trường hợp đã đăng tải thông báo mời thầu, mời quan tâm "
-            "hoặc mời sơ tuyển nhưng không có hồ sơ tham dự, tất cả hồ sơ "
-            "không đáp ứng yêu cầu hoặc tất cả nhà thầu không đáp ứng "
-            "yêu cầu thực hiện gói thầu.",
-            "- Các trường hợp khác thuộc dự toán mua sắm, dự án đầu tư "
-            "công và dự án khác khi đáp ứng quy định sau sửa đổi.",
-            "",
-            "3. Gói thầu thuộc lĩnh vực chiến lược, nghiên cứu khoa học, "
-            "công nghệ, đổi mới sáng tạo và chuyển đổi số",
-            "- Nhiệm vụ nghiên cứu khoa học, công nghệ và đổi mới sáng tạo "
-            "đặc biệt theo quy định pháp luật.",
-            "- Gói thầu sử dụng công nghệ, sản phẩm hoặc hàng hóa, dịch vụ "
-            "thuộc lĩnh vực chiến lược theo quy định liên quan.",
-            "- Các dự án, nhiệm vụ chuyển đổi số; xây dựng, phát triển, "
-            "nâng cấp cơ sở dữ liệu quốc gia, nền tảng số dùng chung, "
-            "hệ thống thông tin giải quyết thủ tục hành chính, nền tảng "
-            "tích hợp chia sẻ dữ liệu và trung tâm giám sát, điều hành "
-            "thông minh theo phạm vi quy định.",
-            "",
-            "4. Gói thầu có giá trị không vượt ngưỡng tại khoản 4 "
-            "sau sửa đổi",
-            "- Dự toán mua sắm không hình thành dự án: không quá "
-            "01 tỷ đồng.",
-            "- Gói thầu dịch vụ tư vấn thuộc dự án: không quá "
-            "03 tỷ đồng.",
-            "- Gói thầu dịch vụ phi tư vấn, hàng hóa, xây lắp, hỗn hợp "
-            "thuộc dự án: không quá 05 tỷ đồng.",
-            "",
-            "5. Gói thầu có điều kiện đặc thù về chuyên môn, nghiệp vụ, "
-            "kỹ thuật, công nghệ hoặc thị trường cung ứng",
-            "- Hàng hóa, dịch vụ chỉ có một cơ sở sản xuất hoặc cung cấp; "
-            "thuốc, thiết bị y tế chỉ có duy nhất một hãng sản xuất "
-            "trên thị trường.",
-            "- Dịch vụ in ấn, tem, biên lai, niêm phong theo quy định; "
-            "in tài liệu phục vụ bầu cử.",
-            "- Tư vấn, thi công di dời công trình hạ tầng kỹ thuật, "
-            "hạ tầng xã hội để giải phóng mặt bằng, tái định cư; "
-            "rà phá bom, mìn, vật nổ.",
-            "- Các trường hợp cần bảo đảm tương thích công nghệ, bản quyền, "
-            "bảo hành hoặc bảo trì khi tiếp tục mua từ nhà thầu, hãng "
-            "sản xuất hay đại lý liên quan.",
-            "- Gói thầu nghiên cứu, thử nghiệm, mua quyền sở hữu trí tuệ, "
-            "bản quyền chương trình phát sóng; một số gói thầu liên quan "
-            "đến dự trữ quốc gia hoặc dịch vụ viễn thông phổ cập.",
-            "- Các gói thầu về quy hoạch, phục vụ hoạt động quy hoạch "
-            "theo quy định của pháp luật.",
-            "- Thuê kho, vận chuyển hoặc bốc xếp hàng tạm giữ trong "
-            "trường hợp đặc thù; một số gói thầu nhập khẩu vũ khí thể thao "
-            "phục vụ hoạt động thể thao theo quy định.",
-            "- Dịch vụ tư vấn, xây dựng hoặc phục chế gắn với tác giả "
-            "phương án kiến trúc, ý tưởng quy hoạch, tác phẩm nghệ thuật, "
-            "khảo cổ hoặc phục hồi di tích thuộc trường hợp luật định.",
-            "- Mua sắm từ hoạt động thanh lý, giải thể, phá sản; hàng hóa "
-            "được mua thông qua giao dịch trên sàn giao dịch hàng hóa.",
-            "",
-            "6. Gói thầu có yêu cầu bảo vệ bí mật nhà nước",
-            "- Áp dụng theo quy định của pháp luật về bảo vệ bí mật "
-            "nhà nước.",
-            "",
-            "7. Gói thầu thuộc dự án quan trọng quốc gia hoặc thuộc "
-            "trường hợp quy định tại pháp luật quản lý ngành, lĩnh vực",
-            "- Gói thầu thuộc dự án quan trọng quốc gia được áp dụng "
-            "chỉ định thầu theo nghị quyết của Quốc hội khi quyết định "
-            "chủ trương đầu tư.",
-            "- Các trường hợp được chỉ định thầu theo pháp luật quản lý "
-            "ngành, lĩnh vực.",
-            "",
-            "NHỮNG NỘI DUNG CẦN LƯU Ý SAU SỬA ĐỔI",
-            "- Khoản 2: sửa đổi điểm a, b và g; bổ sung điểm e1.",
-            "- Khoản 3: sửa đổi quy định liên quan đến các dự án, nhiệm vụ "
-            "mua sắm hoặc thuê dịch vụ phục vụ chuyển đổi số.",
-            "- Khoản 4: áp dụng các ngưỡng 01 tỷ, 03 tỷ và 05 tỷ đồng "
-            "nêu trên thay cho các ngưỡng cũ.",
-            "- Khoản 5: sửa đổi quy định về di dời công trình và hoạt động "
-            "quy hoạch; bổ sung trường hợp mua sắm từ thanh lý, giải thể, "
-            "phá sản và hàng hóa mua qua sàn giao dịch hàng hóa.",
-            "",
-            "Đây là bản tổng hợp để tra cứu nhanh, không phải văn bản "
-            "hợp nhất nguyên văn. Mỗi trường hợp còn phải đáp ứng đầy đủ "
-            "điều kiện, phạm vi và thủ tục tương ứng theo pháp luật.",
-        ]
-
-        original_link = with_page(
-            sources[0]["file_url"],
-            sources[0]["page"],
-            sources[0]["filename"],
-        )
-        amendment_link = with_page(
-            sources[1]["file_url"],
-            sources[1]["page"],
-            sources[1]["filename"],
-        )
-
-        if original_link:
-            lines += ["", f"📎 Văn bản gốc: {original_link}"]
-
-        if amendment_link:
-            lines += ["", f"📎 Văn bản sửa đổi: {amendment_link}"]
-
-        return "\n".join(lines), sources
     async def _expand_with_relations(
         self, query_vec: list[float], hits: list[Hit]
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
