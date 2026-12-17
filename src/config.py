@@ -10,7 +10,7 @@ from urllib.parse import quote
 from dotenv import load_dotenv
 
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")  # nạp OPENAI_API_KEY / GEMINI_API_KEY vào os.environ cho litellm
+load_dotenv(BASE_DIR / ".env", override = True)  # nạp OPENAI_API_KEY / GEMINI_API_KEY vào os.environ cho litellm
 
 
 def _env(name: str, default: str) -> str:

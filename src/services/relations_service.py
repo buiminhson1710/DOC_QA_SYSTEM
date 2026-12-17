@@ -166,32 +166,84 @@ class RelationsService:
         return synced
 
     # ------------------------------------------------------------------ views
-    def _incoming(self, doc_number: str, rel_type: str) -> list[str]:
+    def _incoming(
+        self,
+        doc_number: str,
+        rel_type: str,
+        *,
+        scope: Optional[str] = None,
+        exclude_scope: Optional[str] = None,
+    ) -> list[str]:
         return sorted(
             src for src, rec in self._docs.items()
-            if any(r["type"] == rel_type and self._canon(r["target"]) == doc_number for r in rec.get("outgoing", []))
-        )
+            if any(
+                r["type"] == rel_type
+                and self._canon(r["target"]) == doc_number
+                and (scope is None or r.get("scope", "") == scope)
+                and (exclude_scope is None or r.get("scope", "") != exclude_scope)
+                for r in rec.get("outgoing", [])
+            )
+        )       
 
     def payload_for(self, doc_number: str) -> dict[str, Any]:
-        """Metadata quan hệ ghi vào payload Qdrant (amended_by, status, ...)."""
+        """Tính metadata quan hệ và trạng thái văn bản từ đồ thị."""
         with self._lock:
             rec = self._docs.get(doc_number, {})
             outgoing = rec.get("outgoing", [])
             payload: dict[str, Any] = {}
+
             for rel_type, (out_field, in_field) in _REL_FIELDS.items():
-                payload[out_field] = sorted({self._canon(r["target"]) for r in outgoing if r["type"] == rel_type})
-                payload[in_field] = self._incoming(doc_number, rel_type)
+                if rel_type == "amends":
+                    normal_relations = [
+                        r for r in outgoing
+                        if r["type"] == rel_type
+                        and r.get("scope", "") != "partial_repeal"
+                    ]
+                    payload[out_field] = sorted({
+                        self._canon(r["target"])
+                        for r in normal_relations
+                    })
+                    payload[in_field] = self._incoming(
+                        doc_number,
+                        rel_type,
+                        exclude_scope="partial_repeal",
+                    )
+                else:
+                    payload[out_field] = sorted({
+                        self._canon(r["target"])
+                        for r in outgoing
+                        if r["type"] == rel_type
+                    })
+                    payload[in_field] = self._incoming(
+                        doc_number, rel_type
+                    )
+
+            # Quan hệ bãi bỏ một phần được theo dõi riêng.
+            payload["partially_repeals"] = sorted({
+                self._canon(r["target"])
+                for r in outgoing
+                if r["type"] == "amends"
+                and r.get("scope", "") == "partial_repeal"
+            })
+            payload["partially_repealed_by"] = self._incoming(
+                doc_number,
+                "amends",
+                scope="partial_repeal",
+            )
+
             if payload["repealed_by"]:
                 status = "repealed"
             elif payload["replaced_by"]:
                 status = "replaced"
+            elif payload["partially_repealed_by"]:
+                status = "partially_repealed"
             elif payload["amended_by"]:
                 status = "amended"
             else:
-                status = "unverified"  # CHƯA xác minh: không có dữ liệu bãi bỏ ≠ còn hiệu lực
+                status = "unverified"
+
             payload["status"] = status
             return payload
-
     def base_metadata(self, doc_number: str) -> dict[str, Any]:
         rec = self._docs.get(doc_number, {})
         return {

@@ -8,3 +8,5 @@ storage/*
 !storage/docs/
 storage/docs/*
 !storage/docs/.gitkeep
+
+.env.bak-*

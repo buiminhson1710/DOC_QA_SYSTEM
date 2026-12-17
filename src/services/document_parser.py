@@ -156,13 +156,13 @@ def _clause_from(text: str, start: int, max_len: int = 800) -> str:
 def extract_relations(text: str, own_doc_number: str) -> list[Relation]:
     """Quét các mẫu câu: sửa đổi/bổ sung, thay thế, bãi bỏ văn bản khác."""
     flat = unicodedata.normalize("NFC", re.sub(r"\s+", " ", text))
-    found: dict[tuple[str, str], tuple[str, str]] = {}
+    found: dict[tuple[str, str, str], str] = {}
 
     def add(rel_type: str, raw_num: str, pos: int, scope: str) -> None:
         target = normalize_doc_number(raw_num)
         if target == own_doc_number:
             return
-        found.setdefault((rel_type, target), (_evidence(flat, pos), scope))
+        found.setdefault((rel_type, target, scope), _evidence(flat, pos))
         
     for m in _CHAPTER_AMEND_RE.finditer(flat):
         add("amends", m.group("num"), m.start(), "partial")
@@ -269,7 +269,10 @@ def extract_relations(text: str, own_doc_number: str) -> list[Relation]:
             continue
         add("amends", m.group("num"), m.start(), "partial_repeal")
 
-    return [Relation(t, target, ev, scope) for (t, target), (ev, scope) in found.items()]
+    return [
+    Relation(rel_type, target, evidence, scope)
+    for (rel_type, target, scope), evidence in found.items()
+    ]
 
 
 # ---------------------------------------------------------------------------

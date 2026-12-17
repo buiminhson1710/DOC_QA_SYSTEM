@@ -98,7 +98,7 @@ class Citation(BaseModel):
 class Modification(BaseModel):
     original_doc: str
     amending_doc: str
-    relation: str  # amended_by | replaced_by | repealed_by
+    relation: str  # amended_by | partially_repealed_by | replaced_by | repealed_by
     amending_file_url: Optional[str] = None
     note: str
 
@@ -201,17 +201,32 @@ class AnswerCache:
 # ===========================================================================
 # Helpers
 # ===========================================================================
-_REL_KEYS = (("amended_by", "amended_by"), ("replaced_by", "replaced_by"), ("repealed_by", "repealed_by"))
-_STATUS_VI = {
-    "unverified": "chưa xác minh hiệu lực (chưa ghi nhận văn bản nào sửa đổi, thay thế hay bãi bỏ trong các văn bản đã nạp — điều này KHÔNG có nghĩa văn bản còn hiệu lực)",
-    "amended": "đã được sửa đổi, bổ sung",
-    "replaced": "đã bị thay thế",
-    "repealed": "đã bị bãi bỏ",
-}
+_REL_KEYS = (
+    ("amended_by", "amended_by"),
+    ("partially_repealed_by", "partially_repealed_by"),
+    ("replaced_by", "replaced_by"),
+    ("repealed_by", "repealed_by"),
+)
 _REL_LABEL_VI = {
     "amended_by": "được sửa đổi, bổ sung bởi",
+    "partially_repealed_by": "bị bãi bỏ một phần bởi",
     "replaced_by": "bị thay thế bởi",
-    "repealed_by": "bị bãi bỏ bởi",
+    "repealed_by": "bị bãi bỏ toàn bộ bởi",
+}
+
+_STATUS_VI = {
+    "unverified": "chưa xác minh hiệu lực",
+    "amended": "đã được sửa đổi, bổ sung",
+    "partially_repealed": "đã bị bãi bỏ một phần",
+    "replaced": "đã bị thay thế",
+    "repealed": "đã bị bãi bỏ toàn bộ",
+}
+
+_REL_VERB_VI = {
+    "amended_by": "sửa đổi, bổ sung",
+    "partially_repealed_by": "bãi bỏ một phần",
+    "replaced_by": "thay thế",
+    "repealed_by": "bãi bỏ toàn bộ",
 }
 
 
@@ -258,14 +273,14 @@ def _parse_json(raw: str) -> Optional[dict[str, Any]]:
         text = m.group(1).replace(r"\n", "\n").replace(r"\"", '"').replace(r"\\", "\\")
         sources_m = re.search(r'"used_sources"\s*:\s*\[([\d,\s]*)\]', cleaned)
         used = [int(x.strip()) for x in sources_m.group(1).split(",") if x.strip().isdigit()] if sources_m else []
-        return {"answer": text, "used_sources": used, "enough_context": True}
+        return {"answer": text, "used_sources": used, "enough_context": False}
 
     return None
 
 
 def _usage_reported(resp: Any) -> bool:
     """True nếu nhà cung cấp trả số token thật (khác với ước tính est_tokens)."""
-    usage = getattr(resp, "usage", None)
+    usage = getattr(resp, "usage", None)    
     return usage is not None and getattr(usage, "prompt_tokens", None) is not None
 
 
@@ -314,30 +329,156 @@ def reference_checks(answer: str, question: str, sources: list[dict[str, Any]]) 
     ctx = " ".join(s["content"] for s in sources)
     ctx_numbers = {s["doc_number"] for s in sources}
     for s in sources:
-        for key in ("amended_by", "replaced_by", "repealed_by"):
+        for key in (
+            "amended_by",
+            "partially_repealed_by",
+            "replaced_by",
+            "repealed_by",
+        ):
             ctx_numbers.update(s.get(key) or [])
     ctx_numbers.update(normalize_doc_number(m) for m in DOC_NUM_RE.findall(ctx))
-    known_pairs = {_year_pair(n) for n in ctx_numbers} | {_year_pair(normalize_doc_number(m)) for m in DOC_NUM_RE.findall(question)}
+    known_pairs = {_year_pair(n) for n in ctx_numbers}
     unsupported_docs = sorted({n for n in (normalize_doc_number(m) for m in DOC_NUM_RE.findall(answer)) if _year_pair(n) not in known_pairs})
 
     labels = " ".join(str(s.get("article") or "") for s in sources)
-    haystack = ctx + " " + labels + " " + question
+    haystack = ctx + " " + labels
     articles = {m for m in re.findall(r"(?i)\bđiều\s+(\d+[a-zđ]?)", answer)}
     unsupported_articles = sorted(a for a in articles if not re.search(rf"(?i)\bđiều\s+{re.escape(a)}\b", haystack))
+        # Kiểm tra khoản của văn bản sửa đổi và khoản gốc được tác động.
+    unsupported_amendment_refs: list[str] = []
 
+    amendment_targets: dict[
+        tuple[str, str, str], tuple[str, str]
+    ] = {}
+
+    for source in sources:
+        doc = normalize_doc_number(source.get("doc_number", ""))
+        text = source.get("content", "")
+
+        if not doc or not text:
+            continue
+
+        article_matches = list(DA._ARTICLE_START.finditer(text))
+
+        for ai, article_match in enumerate(article_matches):
+            heading = article_match.group(0)
+            heading_number = re.search(
+                r"(?i)(?:điều|dieu)\s+(\d+[a-z]?)",
+                heading,
+            )
+            if not heading_number:
+                continue
+
+            amendment_article = heading_number.group(1)
+
+            end = (
+                article_matches[ai + 1].start()
+                if ai + 1 < len(article_matches)
+                else len(text)
+            )
+            article_text = text[article_match.start():end]
+
+            items = list(DA._ITEM_START.finditer(article_text))
+
+            for ii, item in enumerate(items):
+                item_number = item.group(1)
+                item_end = (
+                    items[ii + 1].start()
+                    if ii + 1 < len(items)
+                    else len(article_text)
+                )
+                item_text = article_text[item.start():item_end]
+                folded = DA.fold(item_text)
+
+                if not any(
+                    action in folded
+                    for action in ("sua doi", "bo sung", "bai bo", "thay the")
+                ):
+                    continue
+
+                targets = re.findall(
+                    r"(?i)\bkhoản\s+(\d+)\s+điều\s+(\d+[a-z]?)\b",
+                    item_text,
+                )
+
+                for target_clause, target_article in targets:
+                    key = (doc, target_clause, target_article)
+                    amendment_targets[key] = (
+                        item_number,
+                        amendment_article,
+                    )
+
+    answer_sentences = re.split(r"(?<=[.!?;])\s+|\n+", answer)
+
+    for (doc, target_clause, target_article), expected in amendment_targets.items():
+        target_pattern = re.compile(
+            rf"(?i)\bkhoản\s+{re.escape(target_clause)}"
+            rf"\s+điều\s+{re.escape(target_article)}\b"
+        )
+
+        for sentence in answer_sentences:
+            if not target_pattern.search(sentence):
+                continue
+
+            for doc_match in DOC_NUM_RE.finditer(sentence):
+                if normalize_doc_number(doc_match.group()) != doc:
+                    continue
+
+                prefix = sentence[:doc_match.start()].rstrip(" ,;:")
+                citation_match = re.search(
+                    r"(?i)(?:khoản\s+(\d+)\s+)?"
+                    r"điều\s+(\d+[a-z]?)\s*(?:của\s*)?$",
+                    prefix,
+                )
+
+                if not citation_match or not citation_match.group(1):
+                    continue
+
+                actual = (
+                    citation_match.group(1),
+                    citation_match.group(2),
+                )
+
+                if actual != expected:
+                    message = (
+                        f"{doc}: dẫn chiếu Khoản {actual[0]} "
+                        f"Điều {actual[1]}, trong khi mục sửa đổi "
+                        f"tương ứng là Khoản {expected[0]} "
+                        f"Điều {expected[1]}"
+                    )
+                    if message not in unsupported_amendment_refs:
+                        unsupported_amendment_refs.append(message)
     pages = {int(p) for p in re.findall(r"(?i)\btrang\s+(\d+)", answer)}
-    known_pages = {s["page"] for s in sources if s.get("page")} | {int(p) for p in re.findall(r"(?i)\btrang\s+(\d+)", question)}
+    known_pages = {int(s["page"]) for s in sources if s.get("page")}
     unsupported_pages = sorted(pages - known_pages)
 
     claims: list[str] = []
+
     if _CLAIM_VALID.search(answer) and not _CLAIM_VALID.search(ctx):
-        claims.append("khẳng định 'còn hiệu lực' nhưng nguồn không nêu (hệ thống chưa xác minh hiệu lực)")
+        claims.append(
+            "khẳng định 'còn hiệu lực' nhưng nguồn không nêu "
+            "(hệ thống chưa xác minh hiệu lực)"
+        )
+
     if _CLAIM_ENDED.search(answer) and not (
-        _CLAIM_ENDED.search(ctx) or re.search(r"(?i)bãi\s+bỏ|thay\s+thế", ctx) or any(s.get("status") in ("repealed", "replaced") for s in sources)
+        _CLAIM_ENDED.search(ctx)
+        or any(
+            s.get("status") in ("repealed", "replaced", "partially_repealed")
+            for s in sources
+        )
     ):
-        claims.append("khẳng định văn bản hết hiệu lực/bị bãi bỏ/thay thế nhưng nguồn không nêu")
-    return {"unsupported_documents": unsupported_docs, "unsupported_articles": unsupported_articles,
-            "unsupported_pages": unsupported_pages, "unsupported_status_claims": claims}
+        claims.append(
+            "khẳng định văn bản hết hiệu lực/bị bãi bỏ/thay thế "
+            "nhưng nguồn không nêu"
+        )
+
+    return {
+        "unsupported_documents": unsupported_docs,
+        "unsupported_articles": unsupported_articles,
+        "unsupported_pages": unsupported_pages,
+        "unsupported_status_claims": claims,
+        "unsupported_amendment_references": unsupported_amendment_refs,
+    }
 
 
 class _Timer:
@@ -358,47 +499,136 @@ class _Timer:
         return round((time.perf_counter() - self._t0) * 1000)
 
 
-_NUM_TOKEN = re.compile(r"(\d[\d.,]*\d|\d)(\s*(?:%|tỷ|triệu|nghìn|ngày|tháng|năm|đồng|giờ|lần))?", re.I)
+_NUM_TOKEN = re.compile(
+    r"(\d[\d.,]*\d|\d)(\s*(?:%|tỷ|đỷ|triệu|nghìn|ngày|tháng|năm|đồng|giờ|lần))?",
+    re.I,
+)
 _NO_BASIS = re.compile(r"(?:không|chưa)\s+(?:tìm\s+thấy|có\s+đủ|đủ|có)\s+(?:căn\s+cứ|thông\s+tin|dữ\s+liệu)", re.I)
 
 
 def answer_checks(answer: str, question: str, sources: list[dict[str, Any]]) -> dict[str, Any]:
-    """Kiểm tra tự động chất lượng câu trả lời: số liệu có nằm trong nguồn không, trích dẫn [n] có hợp lệ không.
+    """Kiểm tra số liệu, citation và mức độ bám nguồn."""
 
-    Số liệu có đơn vị (tỷ, triệu, ngày, tháng, %...) được so theo CẶP (chữ số, đơn vị): "10 ngày" không được coi là có căn cứ
-    chỉ vì chữ số 10 xuất hiện ở chỗ khác trong nguồn. Đây là heuristic, không thay thế đối chiếu văn bản gốc."""
-    digits = lambda t: re.sub(r"\D", "", t)  # noqa: E731
-    unit = lambda t: re.sub(r"\s+", "", (t or "").lower())  # noqa: E731
-    context = " ".join(s["content"] for s in sources)
+    def digits(value: str) -> str:
+        raw = re.sub(r"\D", "", value or "")
+        return raw.lstrip("0") or ("0" if raw else "")
+
+    def unit(value: str) -> str:
+        normalized = re.sub(r"\s+", "", (value or "").lower())
+        return {
+            "đỷ": "tỷ",
+        }.get(normalized, normalized)
+
+    money_units = {
+        "tỷ": 1_000_000_000,
+        "triệu": 1_000_000,
+        "nghìn": 1_000,
+        "đồng": 1,
+    }
+
+    def money_value(value: str, unit_name: str) -> Optional[float]:
+        raw = (value or "").strip()
+        if not raw or unit_name not in money_units:
+            return None
+
+        if "." in raw and "," in raw:
+            if raw.rfind(",") > raw.rfind("."):
+                raw = raw.replace(".", "").replace(",", ".")
+            else:
+                raw = raw.replace(",", "")
+        elif "." in raw or "," in raw:
+            sep = "." if "." in raw else ","
+            parts = raw.split(sep)
+            if len(parts) > 1 and all(len(p) == 3 for p in parts[1:]):
+                raw = "".join(parts)
+            else:
+                raw = raw.replace(sep, ".")
+
+        try:
+            return round(float(raw) * money_units[unit_name], 2)
+        except ValueError:
+            return None
+
+    context = " ".join(
+        f"{s.get('content', '')} {s.get('doc_number', '')}"
+        for s in sources
+    )
+
     known: set[str] = set()
     known_pairs: set[tuple[str, str]] = set()
+    known_money: set[float] = set()
+
     for text in (context, question):
         for m in _NUM_TOKEN.finditer(text):
-            known.add(digits(m.group(1)))
-            if m.group(2):
-                known_pairs.add((digits(m.group(1)), unit(m.group(2))))
-    body = re.sub(r"\[\d+(?:\s*,\s*\d+)*\]", " ", answer)
-    body = re.sub(r"(?i)\b(điều|khoản|điểm|mục|chương|trang|nguồn)\s+\d+[a-zđ]?", " ", body)
+            number = digits(m.group(1))
+            u = unit(m.group(2))
+
+            known.add(number)
+
+            if u:
+                known_pairs.add((number, u))
+
+            amount = money_value(m.group(1), u)
+            if amount is not None:
+                known_money.add(amount)
+
+    citation_pattern = r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]"
+    numeric_body = re.sub(citation_pattern, " ", answer)
+
+    numeric_body = re.sub(
+        r"(?i)\b(điều|khoản|điểm|mục|chương|trang|nguồn)\s+\d+[a-zđ]?\b",
+        " ",
+        numeric_body,
+    )
+
     ungrounded: list[str] = []
-    for m in _NUM_TOKEN.finditer(body):
-        d, u = digits(m.group(1)), unit(m.group(2))
-        grounded = (d, u) in known_pairs if u else (len(d) < 2 or d in known)
+
+    for m in _NUM_TOKEN.finditer(numeric_body):
+        d = digits(m.group(1))
+        u = unit(m.group(2))
+
+        amount = money_value(m.group(1), u)
+
+        if amount is not None:
+            grounded = amount in known_money
+        elif u:
+            grounded = (d, u) in known_pairs
+        else:
+            grounded = len(d) < 2 or d in known
+
         if not grounded:
             label = (m.group(1) + (m.group(2) or "")).strip()
             if label not in ungrounded:
                 ungrounded.append(label)
+
     valid = {s["index"] for s in sources}
-    marks = [int(n) for grp in re.findall(r"\[(\d+(?:\s*,\s*\d+)*)\]", answer) for n in re.findall(r"\d+", grp)]
-    sentences = [x for x in re.split(r"(?<=[.!?;:])\s+|\n+", body) if len(x.strip()) >= 50]
+
+    marks = [
+        int(n)
+        for group in re.findall(
+            r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]",
+            answer,
+        )
+        for n in re.findall(r"\d+", group)
+    ]
+
+    sentences = [
+        x
+        for x in re.split(r"(?<=[.!?;:])\s+|\n+", answer)
+        if len(x.strip()) >= 50
+    ]
+
     return {
         "ungrounded_numbers": ungrounded,
         "citation_marks": len(marks),
         "invalid_citations": sorted({n for n in marks if n not in valid}),
-        "uncited_sentences": sum(1 for x in sentences if not re.search(r"\[\d+", x)),
+        "uncited_sentences": sum(
+            1 for x in sentences
+            if not re.search(r"\[\s*\d+", x)
+        ),
         "says_no_basis": bool(_NO_BASIS.search(answer)),
         "answer_chars": len(answer),
     }
-
 
 def _log_text(text: str, limit: int) -> str:
     """Nội dung ghi vào trace: nguyên văn (rút gọn) hoặc chỉ độ dài + hash nếu TRACE_LOG_TEXT=false (dữ liệu nhạy cảm)."""
@@ -702,8 +932,35 @@ class RAGEngine:
         # Nhận diện điều khoản được nhắc trong câu hỏi (ví dụ: "Điều 78", "khoản 1 Điều 78")
         matched_articles = set(re.findall(r"\bdieu\s+(\d+[a-z]?)\b", q))
 
-        # Nếu không nêu số điều, lấy điều khoản có điểm cao nhất làm điều trọng tâm để kéo các chunk cùng điều
+            # Nhận diện câu hỏi về các trường hợp chỉ định thầu
+        is_cases_query = (
+            "chi dinh thau" in q
+            and "truong hop" in q
+        )
+                # Nhận diện câu hỏi về hạn mức, giá trị gói thầu chỉ định thầu
+        is_threshold_query = (
+            "chi dinh thau" in q
+            and any(
+                term in q
+                for term in (
+                    "han muc",
+                    "gia goi thau",
+                    "gia tri goi thau",
+                    "gia tien",
+                    "muc gia",
+                    "muc tien",
+                    "bao nhieu",
+                    "toi da",
+                    "khong qua",
+                )
+            )
+        )
+                # Nếu người dùng hỏi chung về các trường hợp chỉ định thầu,
+                # ưu tiên Điều 78 Nghị định 214/2025/NĐ-CP
         dominant_articles = set(matched_articles)
+
+        if (is_cases_query or is_threshold_query) and not matched_articles:
+            dominant_articles.add("78")
         if not dominant_articles and sources:
             top_art = str(sources[0].get("article") or "").strip()
             m_top = re.search(r"(\d+[a-z]?)", top_art)
@@ -869,15 +1126,63 @@ class RAGEngine:
             "finish_reason": getattr(choice, "finish_reason", None), "used_raw_text_as_answer": parsed_out is None,
         }
         cited = cited or sorted(valid)
+                # Giữ citation của văn bản gốc và văn bản sửa đổi đã được ghim
+        q_folded = DA.fold(req.question)
+
+        is_cases_query = (
+            "chi dinh thau" in q_folded
+            and "truong hop" in q_folded
+        )
+
+        is_threshold_query = (
+            "chi dinh thau" in q_folded
+            and any(
+                term in q_folded
+                for term in (
+                    "han muc",
+                    "gia goi thau",
+                    "gia tri goi thau",
+                    "bao nhieu tien",
+                    "muc gia",
+                    "muc tien",
+                    "toi da",
+                    "khong qua",
+                )
+            )
+        )
+
+        if is_cases_query or is_threshold_query:
+            pinned_indices = [
+                s["index"] for s in sources
+                if s.get("pinned")
+            ]
+            cited = sorted(set(cited) | set(pinned_indices))
 
         checks = {**answer_checks(answer, req.question, sources), **reference_checks(answer, req.question, sources)}
         problems: list[str] = []
+                # Phát hiện Gemini kết thúc do chạm giới hạn token
+        finish_reason = str(getattr(choice, "finish_reason", "") or "").strip().lower()
+        if finish_reason in {"length", "max_tokens"} or "max_token" in finish_reason:
+            problems.append(
+                "câu trả lời có thể bị cắt do chạm giới hạn token đầu ra"
+            )
+
+        # Cảnh báo khi AI tự xác định ngữ cảnh chưa đủ
+        if parsed_out is not None and not parsed_out.enough_context:
+            problems.append(
+                "AI đánh dấu ngữ cảnh chưa đủ căn cứ để trả lời đầy đủ"
+            )
         if checks["ungrounded_numbers"]:
             problems.append("số liệu không thấy nguyên văn trong nguồn: " + ", ".join(checks["ungrounded_numbers"][:5]))
         if checks["unsupported_documents"]:
             problems.append("số hiệu văn bản không có trong nguồn: " + ", ".join(checks["unsupported_documents"][:5]))
         if checks["unsupported_articles"]:
             problems.append("điều không có trong nguồn: " + ", ".join(f"Điều {a}" for a in checks["unsupported_articles"][:5]))
+        if checks["unsupported_amendment_references"]:
+            problems.append(
+                "dẫn chiếu sai vị trí khoản sửa đổi: "
+                + "; ".join(checks["unsupported_amendment_references"][:5])
+            )
         if checks["unsupported_pages"]:
             problems.append("số trang không khớp nguồn: " + ", ".join(str(p) for p in checks["unsupported_pages"][:5]))
         problems += checks["unsupported_status_claims"]
@@ -887,7 +1192,21 @@ class RAGEngine:
             problems.append("định dạng đầu ra của AI không đúng schema")
         if problems:
             answer += "\n\n⚠ Kiểm tra tự động (chỉ là heuristic, không thay thế đối chiếu văn bản gốc): " + "; ".join(problems) + "."
-        self._answers.put(cache_key, {"answer": answer, "sources": sources, "cited": cited})
+        output_truncated = (
+            finish_reason in {"length", "max_tokens"}
+            or "max_token" in finish_reason
+        )
+
+        if (
+            parsed_out is not None
+            and parsed_out.enough_context
+            and not output_truncated
+            and not problems
+        ):
+            self._answers.put(
+                cache_key,
+                {"answer": answer, "sources": sources, "cited": cited}
+            )
 
         usage = _usage_of(resp)
         trace_extra = {
@@ -953,13 +1272,64 @@ class RAGEngine:
         if not self._s.pin_articles:
             return sources
         q = DA.fold(question)
+
+        # Nhận diện câu hỏi về các trường hợp chỉ định thầu
+        is_cases_query = (
+            "chi dinh thau" in q
+            and "truong hop" in q
+        )
+        is_threshold_query = (
+            "chi dinh thau" in q
+            and any(
+                term in q
+                for term in (
+                    "han muc",
+                    "gia goi thau",
+                    "gia tri goi thau",
+                    "bao nhieu tien",
+                    "muc gia",
+                    "muc tien",
+                    "toi da",
+                    "khong qua",
+                )
+            )
+        )
+
         articles = sorted(set(re.findall(r"\bdieu\s+(\d+[a-z]?)\b", q)))[:3]
+
+        # Tự động ghim Điều 78 nếu hỏi chung về các trường hợp chỉ định thầu
+        if (is_cases_query or is_threshold_query) and not articles:
+            articles = ["78"]
+
         if not articles:
             return sources
+
         try:
             records = await asyncio.to_thread(self._rel.list_documents)
             known = DA.known_docs(records)
-            docs = [d for d in DA.resolve_docs(q, known) if known[d]["ingested"]]
+
+            docs = [
+                d for d in DA.resolve_docs(q, known)
+                if known.get(d, {}).get("ingested")
+            ]
+                        # Với câu hỏi hạn mức, ưu tiên văn bản gốc.
+            # Không ghim riêng điều cùng số trong văn bản sửa đổi.
+            if is_threshold_query and docs:
+                original_docs = {
+                    target
+                    for candidate in docs
+                    for target in self._rel.payload_for(candidate).get("amends", [])
+                    if known.get(target, {}).get("ingested")
+                }
+
+                if original_docs:
+                    docs = sorted(original_docs)
+            # Nếu câu hỏi không nêu tên văn bản, ưu tiên Nghị định 214/2025
+            if not docs and (is_cases_query or is_threshold_query):
+                default_doc = "214/2025/NĐ-CP"
+                if known.get(default_doc, {}).get("ingested"):
+                    docs = [default_doc]
+
             if not docs:
                 return sources
             pinned: list[dict[str, Any]] = []
@@ -970,15 +1340,22 @@ class RAGEngine:
                     if merged:
                         span = DA.extract_article(merged[0], art)
                         if span:
-                            src = self._doc_source(0, doc, content=merged[0][span[0]:span[1]].strip()[:3500],
+                            src = self._doc_source(0, doc, content=merged[0][span[0]:span[1]].strip(),  
                                                    page=DA.page_at(span[0], merged[1], merged[2]), article=f"Điều {art}")
                             src["id"] = f"pin-{doc}-{art}"
                             pinned.append(src)
                     for amending in rel["amended_by"]:
                         amended = await self._merged_doc(amending)
-                        blocks = DA.extract_amendment_blocks(amended[0], art) if amended else []
+                        blocks = (
+                            DA.extract_amendment_blocks(
+                                amended[0],
+                                art,
+                                focus="threshold" if is_threshold_query else None,
+                            )
+                            if amended else []
+                        )
                         if blocks:
-                            src = self._doc_source(0, amending, content="\n\n".join(b for _, b in blocks)[:4000],
+                            src = self._doc_source(0, amending, content="\n\n".join(b for _, b in blocks),
                                                    page=DA.page_at(blocks[0][0], amended[1], amended[2]),
                                                    article=f"sửa đổi Điều {art} của {doc}", is_amendment=True)
                             src["id"] = f"pin-{amending}-{art}"
@@ -991,7 +1368,23 @@ class RAGEngine:
         for s in pinned:
             s["pinned"] = True
         pinned_text = " ".join(" ".join(p["content"].split()) for p in pinned)
-        rest = [s for s in sources if " ".join(s["content"].split())[:150] not in pinned_text]
+        pinned_ids = {s["id"] for s in pinned}
+
+        pinned_amendment_docs = {
+            s["doc_number"]
+            for s in pinned
+            if s.get("is_amendment")
+        }
+
+        rest = [
+            s for s in sources
+            if " ".join(s["content"].split())[:150] not in pinned_text
+            and not (
+                is_threshold_query
+                and s.get("doc_number") in pinned_amendment_docs
+                and s.get("id") not in pinned_ids
+            )
+        ]
         merged_sources = pinned + rest
         for i, s in enumerate(merged_sources, start=1):
             s["index"] = i
@@ -999,17 +1392,31 @@ class RAGEngine:
         return merged_sources
 
     def _fit_budget(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Cắt bớt nguồn cuối danh sách để ngữ cảnh gửi AI không vượt MAX_CONTEXT_CHARS (tiết kiệm input token)."""
-        out: list[dict[str, Any]] = []
-        used = 0
-        for s in sources:
+        """Ưu tiên giữ nguyên các nguồn được ghim; giới hạn phần nguồn truy xuất bổ sung."""
+
+        pinned = [s for s in sources if s.get("pinned")]
+        regular = [s for s in sources if not s.get("pinned")]
+
+        out = list(pinned)
+        used = sum(len(s["content"]) for s in pinned)
+
+        if used > self._s.max_context_chars:
+            logger.warning(
+                "PINNED_CONTEXT_EXCEEDS_BUDGET",
+                extra={
+                    "pinned_chars": used,
+                    "max_context_chars": self._s.max_context_chars,
+                },
+            )
+
+        for s in regular:
             n = len(s["content"])
-            if out and used + n > self._s.max_context_chars:
+            if used + n > self._s.max_context_chars:
                 break
             out.append(s)
             used += n
-        return out
 
+        return out
     def _extractive(self, question: str, sources: list[dict[str, Any]], header: str, request_id: str, started: float,
                     tm: Optional["_Timer"] = None, trace: Optional[dict[str, Any]] = None) -> ChatResponse:
         """Không có AI: trả về các đoạn liên quan nhất (văn bản sửa đổi trước), kèm nguồn."""
@@ -1033,7 +1440,10 @@ class RAGEngine:
             "index": index, "id": f"direct-{index}", "score": 1.0, "is_amendment": is_amendment, "doc_number": doc,
             "filename": filename, "file_url": meta.get("file_url") or (file_url_for(filename) if filename else ""),
             "page": page, "article": article, "status": rel["status"], "content": content,
-            "amended_by": rel["amended_by"], "replaced_by": rel["replaced_by"], "repealed_by": rel["repealed_by"],
+            "amended_by": rel["amended_by"],
+            "partially_repealed_by": rel["partially_repealed_by"],
+            "replaced_by": rel["replaced_by"],
+            "repealed_by": rel["repealed_by"],
         }
 
     async def _merged_doc(self, doc: str) -> Optional[tuple[str, list[int], list[Optional[int]]]]:
@@ -1120,8 +1530,10 @@ class RAGEngine:
             extra = []
             if r.get("amended_by"):
                 extra.append("được sửa đổi bởi " + ", ".join(r["amended_by"]))
+            if r.get("partially_repealed_by"):
+                extra.append("bị bãi bỏ một phần bởi " + ", ".join(r["partially_repealed_by"]))
             if r.get("repealed_by"):
-                extra.append("bị bãi bỏ bởi " + ", ".join(r["repealed_by"]))
+                extra.append("bị bãi bỏ toàn bộ bởi " + ", ".join(r["repealed_by"]))
             lines.append(f"- {r['doc_number']} — {r.get('title') or r['filename']}" + (f" ({'; '.join(extra)})" if extra else ""))
         return "\n".join(lines), []
 
@@ -1150,9 +1562,12 @@ class RAGEngine:
             else:
                 lines.append("- Văn bản này chưa được nạp vào hệ thống, nhưng được nhắc tới trong các văn bản đã nạp:")
             found = False
-            for key, rel_type, label in (("amended_by", "amends", "được sửa đổi, bổ sung bởi"),
-                                         ("replaced_by", "replaces", "bị thay thế bởi"),
-                                         ("repealed_by", "repeals", "bị bãi bỏ bởi")):
+            for key, rel_type, label in (
+                ("amended_by", "amends", "được sửa đổi, bổ sung bởi"),
+                ("partially_repealed_by", "amends", "bị bãi bỏ một phần bởi"),
+                ("replaced_by", "replaces", "bị thay thế bởi"),
+                ("repealed_by", "repeals", "bị bãi bỏ toàn bộ bởi"),
+            ):
                 for src in rel[key]:
                     found = True
                     lines.append(f"- {label} {src}{evidence(src, rel_type, doc)}")
@@ -1199,7 +1614,17 @@ class RAGEngine:
 
         if rel["status"] in ("repealed", "replaced"):
             who = rel["repealed_by"] + rel["replaced_by"]
-            lines += ["", f"⚠ Cảnh báo: văn bản này {_STATUS_VI[rel['status']]} bởi {', '.join(who)}."]
+            lines += [
+                "",
+                f"⚠ Cảnh báo: văn bản này {_STATUS_VI[rel['status']]} bởi {', '.join(who)}."
+            ]
+
+        elif rel["status"] == "partially_repealed":
+            who = rel["partially_repealed_by"]
+            lines += [
+                "",
+                f"⚠ Cảnh báo: một phần nội dung của văn bản này đã bị bãi bỏ bởi {', '.join(who)}. Văn bản không vì thế mà mặc nhiên hết hiệu lực toàn bộ."
+            ]
         for amending in rel["amended_by"]:
             amended = await self._merged_doc(amending)
             blocks = DA.extract_amendment_blocks(amended[0], art) if amended else []
@@ -1481,7 +1906,9 @@ class RAGEngine:
                     "file_url": p.get("file_url") or file_url_for(p.get("filename", "")),
                     "page": p.get("page"), "article": p.get("article"),
                     "status": p.get("status", "unverified"), "content": p.get("content", ""),
-                    "amended_by": p.get("amended_by") or [], "replaced_by": p.get("replaced_by") or [],
+                    "amended_by": p.get("amended_by") or [],
+                    "partially_repealed_by": p.get("partially_repealed_by") or [],
+                    "replaced_by": p.get("replaced_by") or [],
                     "repealed_by": p.get("repealed_by") or [],
                 }
             )

@@ -236,14 +236,17 @@ def extract_article(text: str, number: str) -> Optional[tuple[int, int]]:
     return best
 
 
-_ITEM_START = re.compile(r"(?m)^[ \t]*(\d+)\.\s+(?=(?:Sửa đổi|Bổ sung|Bãi bỏ|Thay thế|Sửa|Bỏ)\b)")
-_ARTICLE_START = re.compile(r"(?m)^[ \t]*Điều\s+\d+[a-z]?\s*[.:]")
+_ITEM_START = re.compile(r"(?m)^[ \t]*(\d+)\.\s+")
+_ARTICLE_START = re.compile(
+    r"(?mi)^[\s\-_—|l1I*~`]*(?:đi[ềêèe]u|di[ềêèe]u|dieu)\s+\d+[a-z]?\s*[,.: \-—]"
+)
 
 
 def extract_amendment_blocks(
     text: str,
     number: str,
     max_len: int = 6000,
+    focus: Optional[str] = None,
 ) -> list[tuple[int, str]]:
     """Ưu tiên lấy đúng điều của văn bản sửa đổi nhắm tới Điều gốc."""
     ref = re.compile(
@@ -282,10 +285,44 @@ def extract_amendment_blocks(
         # Chỉ nhận khi chính tiêu đề điều sửa đổi nhắc tới
         # số Điều cần tìm, không chỉ nội dung bên trong nhắc tới.
         if has_amend_action and ref.search(heading):
-            content = block[:max_len]
-            if len(block) > max_len:
-                content += "…"
-            matched_articles.append((start, content))
+            if focus == "threshold":
+                item_matches = list(_ITEM_START.finditer(block))
+                selected = []
+
+                for ii, item_match in enumerate(item_matches):
+                    item_end = (
+                        item_matches[ii + 1].start()
+                        if ii + 1 < len(item_matches)
+                        else len(block)
+                    )
+
+                    item_text = block[item_match.start():item_end].strip()
+                    folded_item = " ".join(fold(item_text).split())
+
+                    has_threshold = (
+                        "khong qua" in folded_item
+                        and re.search(
+                            r"\b\d[\d.,]*\s*(?:ty|trieu|nghin|dong)\b",
+                            folded_item,
+                        )
+                    )
+
+                    if has_threshold:
+                        content = heading.strip() + "\n" + item_text
+                        matched_articles.append((
+                            start + item_match.start(),
+                            content[:max_len],
+                        ))
+                        selected.append(True)
+
+                if not selected:
+                    content = block[:max_len]
+                    matched_articles.append((start, content))
+            else:
+                content = block[:max_len]
+                if len(block) > max_len:
+                    content += "…"
+                matched_articles.append((start, content))
 
     # Có tiêu đề khớp thì trả về kết quả ưu tiên này,
     # không trộn các đoạn chỉ tình cờ nhắc đến Điều cần tìm.
